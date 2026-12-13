@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { Inject, Injectable, Logger } from "@nestjs/common"
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm"
 import { HOLD_TTL_MINUTES, type CreateBookingInput } from "@pms/contracts"
@@ -7,6 +8,7 @@ import {
   bookings,
   channels,
   guests,
+  idempotencyKeys,
   properties,
   roomBlocks,
   roomTypes,
@@ -54,7 +56,7 @@ export class BookingService {
    * D3: a double booking is prevented by the database, not by a check-then-insert.
    * The guest, the booking and its audit event commit in one transaction.
    */
-  async createBooking(input: CreateBookingInput) {
+  async createBooking(input: CreateBookingInput, idempotencyKey?: string) {
     const property = await this.property()
 
     const channelCode = input.source === "walkin" ? "walkin" : "direct"
@@ -67,8 +69,23 @@ export class BookingService {
     })
     if (!type) throw new DomainError("room_type_not_found", "Room category not found", 404)
 
-    const booking = await this.db.transaction((tx) =>
-      this.insertBooking(tx, {
+    const requestHash = createHash("sha256").update(JSON.stringify(input)).digest("hex")
+
+    const bookingId = await this.db.transaction(async (tx) => {
+      // #18: requests with the same key take turns. The key is stored in the same
+      // transaction as the booking, so a failed request leaves no key behind.
+      if (idempotencyKey) {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`idempotency:${idempotencyKey}`}))`)
+        const [seen] = await tx.select().from(idempotencyKeys).where(eq(idempotencyKeys.key, idempotencyKey))
+        if (seen) {
+          if (seen.requestHash !== requestHash) {
+            throw new DomainError("idempotency_key_reused", "This key was used for a different request", 422)
+          }
+          return (seen.responseBody as { bookingId: string }).bookingId
+        }
+      }
+
+      const booking = await this.insertBooking(tx, {
         property,
         type,
         channelId: channel.id,
@@ -81,10 +98,21 @@ export class BookingService {
         children: input.children,
         notes: input.notes ?? null,
         guest: input.guest,
-      }),
-    )
+      })
 
-    return this.getById(booking.id)
+      if (idempotencyKey) {
+        await tx.insert(idempotencyKeys).values({
+          key: idempotencyKey,
+          scope: "POST /api/bookings",
+          requestHash,
+          responseStatus: 201,
+          responseBody: { bookingId: booking.id },
+        })
+      }
+      return booking.id
+    })
+
+    return this.getById(bookingId)
   }
 
   /**

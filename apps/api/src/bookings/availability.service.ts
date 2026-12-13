@@ -2,8 +2,9 @@ import { Inject, Injectable } from "@nestjs/common"
 import { and, eq, inArray } from "drizzle-orm"
 import { addDays, eachNight, overlaps } from "@pms/domain"
 import type { Database } from "@pms/db"
-import { bookings, roomBlocks, rooms } from "@pms/db"
+import { bookings, roomBlocks, rooms, roomTypes } from "@pms/db"
 import { occupyingStatuses } from "@pms/domain"
+import { DomainError } from "../common/domain-error"
 import { DRIZZLE } from "../db.module"
 
 export interface DayAvailability {
@@ -17,6 +18,10 @@ export class AvailabilityService {
   constructor(@Inject(DRIZZLE) private readonly db: Database) {}
 
   async forRange(roomTypeId: number, from: string, to: string): Promise<DayAvailability[]> {
+    // #16: an unknown room type is a 404, not an empty result.
+    const [type] = await this.db.select({ id: roomTypes.id }).from(roomTypes).where(eq(roomTypes.id, roomTypeId))
+    if (!type) throw new DomainError("room_type_not_found", "Room category not found", 404)
+
     const candidates = await this.db
       .select({ id: rooms.id })
       .from(rooms)

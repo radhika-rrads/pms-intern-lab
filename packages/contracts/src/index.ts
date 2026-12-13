@@ -108,7 +108,7 @@ const guestInput = z.object({
  */
 export const createBookingInput = z
   .object({
-    roomTypeId: z.number().int().positive(),
+    roomTypeId: z.number().int().positive().max(2147483647),
     checkIn: isoDate,
     checkOut: isoDate,
     source: bookingSource,
@@ -136,7 +136,7 @@ export const listBookingsQuery = z
 // Deliberately no "not in the past" rule here: availability may be queried for any dates.
 export const availabilityQuery = z
   .object({
-    roomTypeId: z.coerce.number().int().positive(),
+    roomTypeId: z.coerce.number().int().positive().max(2147483647),
     from: isoDate,
     to: isoDate,
   })
@@ -213,7 +213,7 @@ export const transitionInput = z.object({
 
 export const createBlockInput = z
   .object({
-    roomId: z.number().int().positive(),
+    roomId: z.number().int().positive().max(2147483647),
     startsOn: isoDate,
     endsOn: isoDate,
     reason: z.string().trim().min(1).max(160),

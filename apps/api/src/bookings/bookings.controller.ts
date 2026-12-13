@@ -1,16 +1,20 @@
-import { Body, Controller, Get, HttpCode, Inject, Param, Post, Query } from "@nestjs/common"
+import { Body, Controller, Get, Headers, HttpCode, Inject, Param, Post, Query } from "@nestjs/common"
 import {
   availabilityQuery,
   bookingAction,
+  createBlockInput,
   createBookingInput,
   listBookingsQuery,
+  MAX_BOOKING_HORIZON_DAYS,
+  MAX_STAY_NIGHTS,
   transitionInput,
 } from "@pms/contracts"
-import { checkBookingWindow, todayIn } from "@pms/domain"
+import { checkBookingWindow, nightsBetween, todayIn } from "@pms/domain"
 import { DomainError } from "../common/domain-error"
 import { AvailabilityService } from "./availability.service"
 import { BookingActionsService } from "./booking-actions.service"
 import { BookingService } from "./booking.service"
+import { RoomBlockService } from "./room-block.service"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -20,6 +24,7 @@ export class BookingsController {
     @Inject(BookingService) private readonly bookings: BookingService,
     @Inject(BookingActionsService) private readonly actions: BookingActionsService,
     @Inject(AvailabilityService) private readonly availability: AvailabilityService,
+    @Inject(RoomBlockService) private readonly blocks: RoomBlockService,
   ) {}
 
   /**
@@ -28,7 +33,12 @@ export class BookingsController {
    * using the property-local date, and fail with the same 422 shape as the schema.
    */
   @Post("bookings")
-  async create(@Body() body: unknown) {
+  async create(@Body() body: unknown, @Headers("idempotency-key") key?: string) {
+    if (key && key.length > 200) {
+      throw new DomainError("validation_error", "Request failed validation", 422, [
+        { path: "Idempotency-Key", message: "at most 200 characters" },
+      ])
+    }
     const input = createBookingInput.parse(body)
 
     const today = todayIn(process.env.PROPERTY_TZ ?? "Asia/Kolkata")
@@ -37,7 +47,7 @@ export class BookingsController {
       throw new DomainError("validation_error", "Request failed validation", 422, issues)
     }
 
-    return this.bookings.createBooking(input)
+    return this.bookings.createBooking(input, key || undefined)
   }
 
   @Post("bookings/:id/:action")
@@ -51,10 +61,10 @@ export class BookingsController {
     return this.actions.apply(id, parsed.data, reason)
   }
 
-  /** Seeded gap (#15): maintenance blocks cannot be created through the API. */
+  /** #15: a block is refused when a stay already covers one of its nights. */
   @Post("room-blocks")
-  async createBlock(@Body() _body: unknown) {
-    throw new DomainError("not_implemented", "Room blocks are not implemented yet", 501)
+  async createBlock(@Body() body: unknown) {
+    return this.blocks.create(createBlockInput.parse(body))
   }
 
   @Get("bookings")
@@ -65,6 +75,13 @@ export class BookingsController {
   @Get("availability")
   async availabilityFor(@Query() query: unknown) {
     const q = availabilityQuery.parse(query)
+    // One row is built per night, so an unlimited range would tie up the server.
+    const limit = MAX_BOOKING_HORIZON_DAYS + MAX_STAY_NIGHTS
+    if (nightsBetween(q.from, q.to) > limit) {
+      throw new DomainError("validation_error", "Request failed validation", 422, [
+        { path: "to", message: `range cannot exceed ${limit} nights` },
+      ])
+    }
     return this.availability.forRange(q.roomTypeId, q.from, q.to)
   }
 }
