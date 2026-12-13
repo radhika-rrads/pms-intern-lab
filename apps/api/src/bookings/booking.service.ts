@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from "@nestjs/common"
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm"
 import { HOLD_TTL_MINUTES, type CreateBookingInput } from "@pms/contracts"
 import type { Database } from "@pms/db"
 import {
@@ -15,6 +15,23 @@ import {
 import { nightsBetween, overlaps, occupyingStatuses } from "@pms/domain"
 import { DomainError } from "../common/domain-error"
 import { DRIZZLE } from "../db.module"
+
+export type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0]
+
+export interface NewBooking {
+  property: typeof properties.$inferSelect
+  type: typeof roomTypes.$inferSelect
+  channelId: number
+  externalRef: string | null
+  actor: string
+  checkIn: string
+  checkOut: string
+  hold: boolean
+  adults: number
+  children: number
+  notes: string | null
+  guest: CreateBookingInput["guest"]
+}
 
 /** True when Postgres rejected a write because of an exclusion constraint (SQLSTATE 23P01). */
 function isExclusionViolation(error: unknown): boolean {
@@ -35,13 +52,7 @@ export class BookingService {
 
   /**
    * D3: a double booking is prevented by the database, not by a check-then-insert.
-   *
-   * Everything happens in one transaction (guest, booking, audit event). The
-   * in-service rooms of the category are locked with FOR UPDATE, in id order, so
-   * competing requests for the same category take turns. This avoids deadlocks
-   * between parallel inserts. Each insert also runs inside its own savepoint: if
-   * bookings_no_overlap still raises 23P01, the next room is tried. When no room
-   * is left the whole transaction is rolled back and the guest gets a 409.
+   * The guest, the booking and its audit event commit in one transaction.
    */
   async createBooking(input: CreateBookingInput) {
     const property = await this.property()
@@ -56,141 +67,205 @@ export class BookingService {
     })
     if (!type) throw new DomainError("room_type_not_found", "Room category not found", 404)
 
-    // Expired holds still block a room in the database (the constraint cannot see
-    // the clock), so release them first. This commits on its own: it must survive
-    // even when the booking below fails with a 409.
-    await this.releaseExpiredHolds(property.id, input.roomTypeId)
-
-    const holdExpiresAt = input.hold ? new Date(Date.now() + HOLD_TTL_MINUTES * 60_000) : null
-
-    const booking = await this.db.transaction(async (tx) => {
-      // Inside a transaction, use `tx` only: a second connection per request could
-      // exhaust the pool and deadlock under load.
-      // NOTE (#14): the guest is still inserted per request; dedupe comes later.
-      const [guest] = await tx
-        .insert(guests)
-        .values({
-          name: input.guest.name,
-          email: input.guest.email ?? null,
-          phone: input.guest.phone ?? null,
-        })
-        .returning()
-
-      // The row locks are held until this transaction commits or rolls back.
-      const candidates = await tx
-        .select()
-        .from(rooms)
-        .where(
-          and(
-            eq(rooms.propertyId, property.id),
-            eq(rooms.roomTypeId, input.roomTypeId),
-            eq(rooms.status, "in_service"),
-          ),
-        )
-        .orderBy(asc(rooms.id))
-        .for("update")
-
-      if (candidates.length === 0) {
-        throw new DomainError("room_unavailable", "No room of that category is free for those dates", 409)
-      }
-
-      const ids = candidates.map((c) => c.id)
-      const [stays, blocks] = await Promise.all([
-        tx
-          .select({ roomId: bookings.roomId, checkIn: bookings.checkIn, checkOut: bookings.checkOut })
-          .from(bookings)
-          .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses))),
-        tx
-          .select({ roomId: roomBlocks.roomId, startsOn: roomBlocks.startsOn, endsOn: roomBlocks.endsOn })
-          .from(roomBlocks)
-          .where(inArray(roomBlocks.roomId, ids)),
-      ])
-
-      const wanted = { from: input.checkIn, to: input.checkOut }
-      // For stays this pre-filter only saves pointless attempts: the constraint is the guard.
-      // Blocks live in another table, so the constraint cannot see them: skip those here.
-      const free = candidates.filter(
-        (room) =>
-          !stays.some((s) => s.roomId === room.id && overlaps(wanted, { from: s.checkIn, to: s.checkOut })) &&
-          !blocks.some((b) => b.roomId === room.id && overlaps(wanted, { from: b.startsOn, to: b.endsOn })),
-      )
-
-      for (const room of free) {
-        try {
-          // Nested transaction = savepoint, so a failed insert does not abort the outer one.
-          const inserted = await tx.transaction(async (attempt) => {
-            const [row] = await attempt
-              .insert(bookings)
-              .values({
-                propertyId: property.id,
-                roomId: room.id,
-                roomTypeId: input.roomTypeId,
-                guestId: guest!.id,
-                channelId: channel.id,
-                checkIn: input.checkIn,
-                checkOut: input.checkOut,
-                status: input.hold ? "hold" : "confirmed",
-                adults: input.adults,
-                children: input.children,
-                rateCents: type.baseRateCents * nightsBetween(input.checkIn, input.checkOut),
-                currency: property.currency,
-                holdExpiresAt,
-                notes: input.notes ?? null,
-              })
-              .returning()
-            return row!
-          })
-
-          // Same transaction as the booking: no booking without its audit row.
-          await tx.insert(bookingEvents).values({
-            bookingId: inserted.id,
-            propertyId: property.id,
-            type: "created",
-            actor: input.source === "walkin" ? "front-desk" : "channel",
-            payload: { status: inserted.status, roomId: room.id },
-          })
-
-          return inserted
-        } catch (error) {
-          if (isExclusionViolation(error)) continue // lost the race for this room, try the next
-          throw error
-        }
-      }
-
-      // Nothing free: roll everything back (including the guest row) and report a conflict.
-      throw new DomainError("room_unavailable", "No room of that category is free for those dates", 409)
-    })
+    const booking = await this.db.transaction((tx) =>
+      this.insertBooking(tx, {
+        property,
+        type,
+        channelId: channel.id,
+        externalRef: null,
+        actor: input.source === "walkin" ? "front-desk" : "reservation",
+        checkIn: input.checkIn,
+        checkOut: input.checkOut,
+        hold: input.hold,
+        adults: input.adults,
+        children: input.children,
+        notes: input.notes ?? null,
+        guest: input.guest,
+      }),
+    )
 
     return this.getById(booking.id)
   }
 
-  /** Moves holds past their expiry to `cancelled` so they stop blocking the room. */
-  private async releaseExpiredHolds(propertyId: number, roomTypeId: number) {
-    await this.db.transaction(async (tx) => {
-      const released = await tx
-        .update(bookings)
-        .set({ status: "cancelled", updatedAt: new Date(), version: sql`${bookings.version} + 1` })
-        .where(
-          and(
-            eq(bookings.roomTypeId, roomTypeId),
-            eq(bookings.status, "hold"),
-            sql`${bookings.holdExpiresAt} <= now()`,
-          ),
-        )
-        .returning({ id: bookings.id })
+  /**
+   * The one place a booking is created. The direct API and the channel webhook
+   * both call it inside their own transaction, so use `tx` only in here.
+   */
+  async insertBooking(tx: Tx, request: NewBooking) {
+    const { property, type } = request
+    const guestId = await this.findOrCreateGuest(tx, request.guest)
+    const holdExpiresAt = request.hold ? new Date(Date.now() + HOLD_TTL_MINUTES * 60_000) : null
 
-      if (released.length > 0) {
-        await tx.insert(bookingEvents).values(
-          released.map((r) => ({
-            bookingId: r.id,
-            propertyId,
-            type: "cancelled",
-            actor: "system",
-            payload: { reason: "hold_expired" },
-          })),
-        )
-      }
+    const booking = await this.claimRoom(
+      tx,
+      { propertyId: property.id, roomTypeId: type.id, from: request.checkIn, to: request.checkOut },
+      async (savepoint, roomId) => {
+        const [row] = await savepoint
+          .insert(bookings)
+          .values({
+            propertyId: property.id,
+            roomId,
+            roomTypeId: type.id,
+            guestId,
+            channelId: request.channelId,
+            externalRef: request.externalRef,
+            checkIn: request.checkIn,
+            checkOut: request.checkOut,
+            status: request.hold ? "hold" : "confirmed",
+            adults: request.adults,
+            children: request.children,
+            rateCents: type.baseRateCents * nightsBetween(request.checkIn, request.checkOut),
+            currency: property.currency,
+            holdExpiresAt,
+            notes: request.notes,
+          })
+          .returning()
+        return row!
+      },
+    )
+    if (!booking) {
+      throw new DomainError("room_unavailable", "No room of that category is free for those dates", 409)
+    }
+
+    await tx.insert(bookingEvents).values({
+      bookingId: booking.id,
+      propertyId: property.id,
+      type: "created",
+      actor: request.actor,
+      payload: { status: booking.status, roomId: booking.roomId },
     })
+    return booking
+  }
+
+  /**
+   * Finds a free room of the category and runs `write` for it in a savepoint.
+   * Returns null when no room is free.
+   *
+   * The category's rooms are locked with FOR UPDATE in id order, so competing
+   * requests take turns. bookings_no_overlap remains the final guard.
+   */
+  async claimRoom<T>(
+    tx: Tx,
+    want: {
+      propertyId: number
+      roomTypeId: number
+      from: string
+      to: string
+      ignoreBookingId?: string
+      preferRoomId?: number | null
+    },
+    write: (savepoint: Tx, roomId: number) => Promise<T>,
+  ): Promise<T | null> {
+    const candidates = await tx
+      .select({ id: rooms.id })
+      .from(rooms)
+      .where(
+        and(
+          eq(rooms.propertyId, want.propertyId),
+          eq(rooms.roomTypeId, want.roomTypeId),
+          eq(rooms.status, "in_service"),
+        ),
+      )
+      .orderBy(asc(rooms.id))
+      .for("update")
+    if (candidates.length === 0) return null
+
+    // Expired holds still block a room in the database: the constraint cannot see the clock.
+    await this.releaseExpiredHolds(tx, want.propertyId, want.roomTypeId, want.ignoreBookingId)
+
+    const ids = candidates.map((c) => c.id)
+    const stays = await tx
+      .select({ id: bookings.id, roomId: bookings.roomId, checkIn: bookings.checkIn, checkOut: bookings.checkOut })
+      .from(bookings)
+      .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses)))
+    const blocks = await tx
+      .select({ roomId: roomBlocks.roomId, startsOn: roomBlocks.startsOn, endsOn: roomBlocks.endsOn })
+      .from(roomBlocks)
+      .where(inArray(roomBlocks.roomId, ids))
+
+    const wanted = { from: want.from, to: want.to }
+    // Blocks live in another table, so the constraint cannot see them: skip those rooms here.
+    const free = ids.filter(
+      (roomId) =>
+        !stays.some(
+          (s) =>
+            s.roomId === roomId &&
+            s.id !== want.ignoreBookingId &&
+            overlaps(wanted, { from: s.checkIn, to: s.checkOut }),
+        ) && !blocks.some((b) => b.roomId === roomId && overlaps(wanted, { from: b.startsOn, to: b.endsOn })),
+    )
+    // Keep the current room when it still fits.
+    free.sort((a, b) => Number(b === want.preferRoomId) - Number(a === want.preferRoomId))
+
+    for (const roomId of free) {
+      try {
+        // Nested transaction = savepoint, so a failed write does not abort the outer one.
+        return await tx.transaction((savepoint) => write(savepoint, roomId))
+      } catch (error) {
+        if (!isExclusionViolation(error)) throw error
+      }
+    }
+    return null
+  }
+
+  /**
+   * #14: one guest per email (case-insensitive) or phone (digits only). The
+   * advisory locks make two requests for the same contact take turns.
+   */
+  private async findOrCreateGuest(tx: Tx, guest: CreateBookingInput["guest"]): Promise<number> {
+    const email = guest.email?.toLowerCase() ?? null
+    const phone = guest.phone?.replace(/\D/g, "") || null
+
+    const keys = [email && `guest-email:${email}`, phone && `guest-phone:${phone}`]
+      .filter((key): key is string => Boolean(key))
+      .sort()
+    for (const key of keys) {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key}))`)
+    }
+
+    const matches = [
+      email ? sql`lower(${guests.email}) = ${email}` : null,
+      phone ? sql`regexp_replace(${guests.phone}, '[^0-9]', '', 'g') = ${phone}` : null,
+    ]
+    for (const match of matches) {
+      if (!match) continue
+      const [found] = await tx.select({ id: guests.id }).from(guests).where(match).orderBy(asc(guests.id)).limit(1)
+      if (found) return found.id
+    }
+
+    const [created] = await tx
+      .insert(guests)
+      .values({ name: guest.name, email: guest.email ?? null, phone: guest.phone ?? null })
+      .returning({ id: guests.id })
+    return created!.id
+  }
+
+  /** Moves holds past their expiry to `cancelled` so they stop blocking the room. */
+  private async releaseExpiredHolds(tx: Tx, propertyId: number, roomTypeId: number, keepId?: string) {
+    const released = await tx
+      .update(bookings)
+      .set({ status: "cancelled", updatedAt: new Date(), version: sql`${bookings.version} + 1` })
+      .where(
+        and(
+          eq(bookings.roomTypeId, roomTypeId),
+          eq(bookings.status, "hold"),
+          sql`${bookings.holdExpiresAt} <= now()`,
+          keepId ? ne(bookings.id, keepId) : undefined,
+        ),
+      )
+      .returning({ id: bookings.id })
+
+    if (released.length > 0) {
+      await tx.insert(bookingEvents).values(
+        released.map((r) => ({
+          bookingId: r.id,
+          propertyId,
+          type: "cancelled",
+          actor: "system",
+          payload: { reason: "hold_expired" },
+        })),
+      )
+    }
   }
 
   async list(filters: { from?: string; to?: string; status?: string }) {
@@ -255,13 +330,13 @@ export class BookingService {
     }
   }
 
-  private async property() {
+  async property() {
     const [row] = await this.db.select().from(properties).limit(1)
     if (!row) throw new DomainError("property_missing", "No property configured", 500)
     return row
   }
 
-  private async channel(code: string) {
+  async channel(code: string) {
     const [row] = await this.db.select().from(channels).where(eq(channels.code, code))
     return row ?? null
   }
