@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Inject, Param, Post, Query } from "@nestjs/common"
 import { availabilityQuery, createBookingInput, listBookingsQuery } from "@pms/contracts"
+import { checkBookingWindow, todayIn } from "@pms/domain"
 import { DomainError } from "../common/domain-error"
 import { AvailabilityService } from "./availability.service"
 import { BookingService } from "./booking.service"
@@ -12,14 +13,20 @@ export class BookingsController {
   ) {}
 
   /**
-   * Seeded defect D2 (TASKS.md, hidden test #9):
-   * the body is parsed for *shape* only. checkOut <= checkIn, past dates,
-   * zero-night stays and the booking horizon are all accepted here and only
-   * fail later inside Postgres — as a 500.
+   * D2: the schema rejects bad shapes, zero-night, inverted and over-long stays.
+   * The rules that need "today" (past dates, booking horizon) are checked here,
+   * using the property-local date, and fail with the same 422 shape as the schema.
    */
   @Post("bookings")
   async create(@Body() body: unknown) {
     const input = createBookingInput.parse(body)
+
+    const today = todayIn(process.env.PROPERTY_TZ ?? "Asia/Kolkata")
+    const issues = checkBookingWindow(input.checkIn, today)
+    if (issues.length > 0) {
+      throw new DomainError("validation_error", "Request failed validation", 422, issues)
+    }
+
     return this.bookings.createBooking(input)
   }
 
