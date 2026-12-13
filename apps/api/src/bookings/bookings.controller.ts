@@ -1,14 +1,24 @@
-import { Body, Controller, Get, Inject, Param, Post, Query } from "@nestjs/common"
-import { availabilityQuery, createBookingInput, listBookingsQuery } from "@pms/contracts"
+import { Body, Controller, Get, HttpCode, Inject, Param, Post, Query } from "@nestjs/common"
+import {
+  availabilityQuery,
+  bookingAction,
+  createBookingInput,
+  listBookingsQuery,
+  transitionInput,
+} from "@pms/contracts"
 import { checkBookingWindow, todayIn } from "@pms/domain"
 import { DomainError } from "../common/domain-error"
 import { AvailabilityService } from "./availability.service"
+import { BookingActionsService } from "./booking-actions.service"
 import { BookingService } from "./booking.service"
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 @Controller("api")
 export class BookingsController {
   constructor(
     @Inject(BookingService) private readonly bookings: BookingService,
+    @Inject(BookingActionsService) private readonly actions: BookingActionsService,
     @Inject(AvailabilityService) private readonly availability: AvailabilityService,
   ) {}
 
@@ -30,10 +40,15 @@ export class BookingsController {
     return this.bookings.createBooking(input)
   }
 
-  /** Seeded gap (#11–#13): front-desk actions are not implemented. */
   @Post("bookings/:id/:action")
-  async action(@Param("id") _id: string, @Param("action") action: string) {
-    throw new DomainError("not_implemented", `Booking action '${action}' is not implemented yet`, 501)
+  @HttpCode(200)
+  async action(@Param("id") id: string, @Param("action") action: string, @Body() body: unknown) {
+    const parsed = bookingAction.safeParse(action)
+    if (!parsed.success) throw new DomainError("unknown_action", "Unknown action", 404)
+    if (!UUID.test(id)) throw new DomainError("not_found", "Booking not found", 404)
+
+    const { reason } = transitionInput.parse(body ?? {})
+    return this.actions.apply(id, parsed.data, reason)
   }
 
   /** Seeded gap (#15): maintenance blocks cannot be created through the API. */
